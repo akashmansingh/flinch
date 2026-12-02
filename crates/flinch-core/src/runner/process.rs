@@ -1,6 +1,6 @@
+use super::process_guard::{configure_command_isolation, ProcessTreeGuard};
 use crate::error::{FlinchError, Result};
 use crate::harness::{HarnessResult, PreviewOptions};
-use command_group::AsyncCommandGroup;
 use std::process::Stdio;
 use tempfile::tempdir;
 use tokio::fs;
@@ -13,12 +13,23 @@ pub struct RunnerConfig {
     pub timeout_sec: u64,
 }
 
+/// Multi-engine scrub-strip render request (harness `--scrub-*` arguments).
+#[derive(Default)]
+pub struct ScrubOptions {
+    pub dir: String,
+    pub engine: String,
+    pub samples: u32,
+    pub max_frames: u32,
+}
+
 #[derive(Default)]
 pub struct ExportOptions {
     pub save_blend: Option<String>,
     pub render_image: Option<String>,
     /// View, shading and size for `render_image`; ignored when no image is rendered.
     pub preview: PreviewOptions,
+    /// Evenly-spaced scrub frames rendered after the script succeeds.
+    pub scrub: Option<ScrubOptions>,
 }
 
 pub struct Runner {
@@ -85,17 +96,35 @@ impl Runner {
                 cmd.arg("--render-image").arg(img);
                 cmd.args(opts.preview.to_args());
             }
+            if let Some(scrub) = &opts.scrub {
+                cmd.arg("--scrub-dir").arg(&scrub.dir);
+                if !scrub.engine.is_empty() {
+                    cmd.arg("--scrub-engine").arg(&scrub.engine);
+                }
+                cmd.arg("--scrub-samples").arg(scrub.samples.to_string());
+                cmd.arg("--scrub-frames").arg(scrub.max_frames.to_string());
+            }
         }
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        // Spawn with process group / job object
+        // Spawn with unified process-tree isolation:
+        // Unix: own process group + killpg(SIGTERM -> SIGKILL); Windows: Job Object.
+        configure_command_isolation(&mut cmd);
         let mut child = cmd
-            .group_spawn()
+            .spawn()
+            .map_err(|e| FlinchError::RunnerError(e.to_string()))?;
+        let mut guard = ProcessTreeGuard::attach(&child)
             .map_err(|e| FlinchError::RunnerError(e.to_string()))?;
 
-        let stdout = child.inner().stdout.take().expect("stdout piped");
-        let stderr = child.inner().stderr.take().expect("stderr piped");
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| FlinchError::RunnerError("stdout not piped".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| FlinchError::RunnerError("stderr not piped".to_string()))?;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
 
@@ -148,15 +177,20 @@ impl Runner {
 
         match timeout(timeout_duration, run_task).await {
             Ok(Ok(_status)) => {
-                // Done normally
+                // Done normally: disarm so Drop does not kill an exited tree.
+                guard.disarm();
             }
             Ok(Err(e)) => {
+                let _ = guard
+                    .terminate_tree(&mut child, Duration::from_secs(2))
+                    .await;
                 return Err(FlinchError::RunnerError(e.to_string()));
             }
             Err(_) => {
-                // Timeout => kill process group
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                // Timeout => SIGTERM, grace period, then SIGKILL the whole tree.
+                let _ = guard
+                    .terminate_tree(&mut child, Duration::from_secs(2))
+                    .await;
                 return Ok(HarnessResult {
                     schema: 1,
                     ok: false,
@@ -185,6 +219,9 @@ impl Runner {
                     checks: vec![],
                     duration_ms: (self.config.timeout_sec * 1000) as u32,
                     rewritten_script: None,
+                    rewrites: vec![],
+                    static_warnings: vec![],
+                    render_artifacts: None,
                 });
             }
         }
