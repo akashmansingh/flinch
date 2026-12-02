@@ -25,6 +25,10 @@ use ts_rs::TS;
 pub struct AttemptRecord {
     pub prompt: String,
     pub raw_response: String,
+    /// The script exactly as extracted from the model reply (pre-AST-rewrite).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_script: Option<String>,
+    /// The script that was actually executed (post compatibility rewrite).
     pub script: String,
     pub harness_result: Option<HarnessResult>,
 }
@@ -163,6 +167,7 @@ impl Agent {
                 attempts_record.push(AttemptRecord {
                     prompt: user_prompt.to_string(),
                     raw_response: raw_response.clone(),
+                    extracted_script: None,
                     script: "".to_string(),
                     harness_result: None,
                 });
@@ -183,6 +188,7 @@ impl Agent {
                 attempts_record.push(AttemptRecord {
                     prompt: user_prompt.to_string(),
                     raw_response: raw_response.clone(),
+                    extracted_script: None,
                     script: "".to_string(),
                     harness_result: None,
                 });
@@ -230,6 +236,9 @@ impl Agent {
                         checks: vec![],
                         duration_ms: 0,
                         rewritten_script: None,
+                        rewrites: vec![],
+                        static_warnings: vec![],
+                        render_artifacts: None,
                     }
                 }
             };
@@ -243,6 +252,7 @@ impl Agent {
             attempts_record.push(AttemptRecord {
                 prompt: user_prompt.to_string(),
                 raw_response: raw_response.clone(),
+                extracted_script: Some(script.clone()),
                 script: final_script,
                 harness_result: Some(harness_res.clone()),
             });

@@ -27,6 +27,18 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import framing  # noqa: E402
 
+# Single-pass AST analyzer / compatibility rewriter + multi-engine scrub renderer.
+# Both are pure-stdlib/bpy modules shipped next to this file; degrade gracefully
+# if an older checkout is missing them.
+try:
+    import ast_compat  # noqa: E402
+except ImportError:
+    ast_compat = None
+try:
+    import render_controller  # noqa: E402
+except ImportError:
+    render_controller = None
+
 # Object types that produce visible geometry (used for framing the preview camera).
 GEOM_TYPES = {
     "MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD",
@@ -110,6 +122,18 @@ class BlenderCompatRewriter(ast.NodeTransformer):
     def __init__(self):
         super().__init__()
         self.used_socket_helper = False
+        # Auditable record of every rewrite this pass applies (surfaced in
+        # result["rewrites"] so evals can separate raw vs rewritten pass rates).
+        self.rewrites = []
+
+    def _record(self, node, rule_id, before, after, reason):
+        self.rewrites.append({
+            "line": getattr(node, "lineno", 0) or 0,
+            "rule_id": rule_id,
+            "before": before,
+            "after": after,
+            "reason": reason,
+        })
 
     def visit_Subscript(self, node):
         self.generic_visit(node)
@@ -117,7 +141,14 @@ class BlenderCompatRewriter(ast.NodeTransformer):
         if isinstance(node.value, ast.Attribute) and node.value.attr == "inputs":
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                 if node.slice.value in self.SOCKET_MAP:
+                    old_key = node.slice.value
                     self.used_socket_helper = True
+                    self._record(
+                        node, "PRINCIPLED_BSDF_SOCKET_HELPER",
+                        f'inputs["{old_key}"]',
+                        f'_flinch_socket(inputs, "{old_key}")',
+                        "Principled BSDF socket renamed in Blender 4.0+; helper tries alias fallbacks.",
+                    )
                     return ast.Call(
                         func=ast.Name(id="_flinch_socket", ctx=ast.Load()),
                         args=[node.value, node.slice],
@@ -132,7 +163,14 @@ class BlenderCompatRewriter(ast.NodeTransformer):
             if isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "inputs":
                 if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                     if node.args[0].value in self.SOCKET_MAP:
+                        old_key = node.args[0].value
                         self.used_socket_helper = True
+                        self._record(
+                            node, "PRINCIPLED_BSDF_SOCKET_GET",
+                            f'inputs.get("{old_key}")',
+                            f'_flinch_socket_get(inputs, "{old_key}")',
+                            "Principled BSDF socket renamed in Blender 4.0+; helper tries alias fallbacks.",
+                        )
                         default_arg = node.args[1] if len(node.args) > 1 else ast.Constant(value=None)
                         return ast.Call(
                             func=ast.Name(id="_flinch_socket_get", ctx=ast.Load()),
@@ -142,17 +180,33 @@ class BlenderCompatRewriter(ast.NodeTransformer):
 
         # 2. Rewrite bpy.ops.object.mode_set(mode='END'/'DEFAULT') -> mode='OBJECT'
         if isinstance(node.func, ast.Attribute) and node.func.attr == "mode_set":
+            changed = False
             for kw in node.keywords:
                 if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and kw.value.value in ("END", "DEFAULT"):
                     kw.value.value = "OBJECT"
+                    changed = True
             if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value in ("END", "DEFAULT"):
                 node.args[0].value = "OBJECT"
+                changed = True
+            if changed:
+                self._record(
+                    node, "MODE_SET_OBJECT",
+                    "mode_set(mode='END'/'DEFAULT')",
+                    "mode_set(mode='OBJECT')",
+                    "'END'/'DEFAULT' edit modes were removed; OBJECT is the headless-safe mode.",
+                )
 
         # 3. Rewrite bpy.ops.mesh.primitive_torus_add(segments=...) -> major_segments
         if isinstance(node.func, ast.Attribute) and node.func.attr == "primitive_torus_add":
             for kw in node.keywords:
                 if kw.arg == "segments":
                     kw.arg = "major_segments"
+                    self._record(
+                        node, "TORUS_SEGMENTS_RENAME",
+                        "primitive_torus_add(segments=...)",
+                        "primitive_torus_add(major_segments=...)",
+                        "Torus operator keyword renamed in Blender 4.x+.",
+                    )
 
         return node
 
@@ -160,13 +214,49 @@ class BlenderCompatRewriter(ast.NodeTransformer):
         self.generic_visit(node)
         # 1. Rewrite modifier.subdivisions -> modifier.levels
         if node.attr in ("subdivisions", "subdivision_levels"):
+            old = node.attr
             node.attr = "levels"
+            self._record(
+                node, "MODIFIER_LEVELS_RENAME",
+                f".{old}",
+                ".levels",
+                "Subdivision modifier level property renamed in Blender 4.x+.",
+            )
 
         # 2. Rewrite mat.grease_pencil.stroke_color -> mat.grease_pencil.color
         if node.attr == "stroke_color" and isinstance(node.value, ast.Attribute) and node.value.attr == "grease_pencil":
             node.attr = "color"
+            self._record(
+                node, "GP_STROKE_COLOR_RENAME",
+                ".stroke_color",
+                ".color",
+                "Grease Pencil material stroke color property renamed.",
+            )
+
+        # 3. Rewrite bpy.data.grease_pencils -> bpy.data.grease_pencils_v3 (Blender 4.3+/5.2)
+        if node.attr == "grease_pencils" and _dotted_name(node.value) == "bpy.data":
+            node.attr = "grease_pencils_v3"
+            self._record(
+                node, "GPV3_DATA_COLLECTION",
+                "bpy.data.grease_pencils",
+                "bpy.data.grease_pencils_v3",
+                "Blender 4.3+/5.2 Grease Pencil v3 uses bpy.data.grease_pencils_v3.",
+            )
 
         return node
+
+
+def _dotted_name(node):
+    """'bpy.data.grease_pencils' style dotted path for an ast.Attribute/Name chain."""
+    parts = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    parts.reverse()
+    return ".".join(parts)
 
 
 # --------------------------------------------------------------------------------------
@@ -730,6 +820,11 @@ def main():
         "render": None,
         "duration_ms": 0,
         "rewritten_script": None,
+        # Auditable AST rewrite + static-scan records (schema stays 1: additive keys).
+        "rewrites": [],
+        "static_warnings": [],
+        # Multi-engine evenly-spaced scrub frames for the desktop viewport.
+        "render_artifacts": None,
     }
 
     parser = argparse.ArgumentParser()
@@ -754,6 +849,14 @@ def main():
     parser.add_argument("--height", type=int, help="Preview height in pixels (default 360)")
     parser.add_argument("--framing", default="auto", choices=["auto", "off"],
                         help="auto: reframe the camera when it misses the subject; off: keep it")
+    parser.add_argument("--scrub-dir", required=False,
+                        help="Directory for an evenly-spaced multi-engine scrub strip")
+    parser.add_argument("--scrub-frames", type=int, default=8,
+                        help="Max frames in the scrub strip (default 8)")
+    parser.add_argument("--scrub-engine", default="workbench",
+                        help="Scrub strip engine: workbench, eevee, cycles (default workbench)")
+    parser.add_argument("--scrub-samples", type=int, default=16,
+                        help="Samples per pixel for the scrub strip (clamped 1-256)")
 
     # Blender's sys.argv contains its own args; ours come after "--".
     if "--" in sys.argv:
@@ -776,18 +879,52 @@ def main():
         with open(args.script, "r") as f:
             code = f.read()
 
-        # 1. Syntax check & compatibility transformation
+        # 1. Syntax check, static scan & compatibility transformation.
+        # ast_compat.py is the single-pass analyzer: syntax errors, untrusted-code
+        # warnings, and auditable Blender 4.3+/5.2 rewrites (GPv3, Principled sockets).
+        original_code = code
+        if ast_compat is not None:
+            try:
+                analysis = ast_compat.analyze_and_rewrite(
+                    code, work_dir=os.path.dirname(os.path.abspath(args.script))
+                )
+            except Exception as ast_err:
+                result["warnings"].append(f"AST pre-pass failed: {ast_err}")
+                analysis = None
+            if analysis is not None:
+                if not analysis.ok:
+                    se = analysis.syntax_error or {}
+                    result["stage"] = "syntax"
+                    result["error"] = {
+                        "type": se.get("type", "SyntaxError"),
+                        "message": se.get("message", "syntax error"),
+                        "traceback": se.get("traceback", ""),
+                        "line": se.get("line") or 0,
+                    }
+                    return
+                for r in analysis.rewrites:
+                    result["rewrites"].append({
+                        "line": r.line, "rule_id": r.rule_id,
+                        "before": r.before, "after": r.after, "reason": r.reason,
+                    })
+                for w in analysis.warnings:
+                    result["static_warnings"].append({
+                        "line": w.line, "code": w.code, "message": w.message,
+                    })
+                    result["warnings"].append(f"[static] line {w.line}: {w.message}")
+                code = analysis.rewritten_source
         try:
             tree = ast.parse(code)
             try:
                 rewriter = BlenderCompatRewriter()
                 tree = rewriter.visit(tree)
+                result["rewrites"].extend(rewriter.rewrites)
                 if rewriter.used_socket_helper:
                     helper_tree = ast.parse(SOCKET_HELPERS_CODE)
                     tree.body = helper_tree.body + tree.body
                 ast.fix_missing_locations(tree)
                 unparsed = ast.unparse(tree)
-                if unparsed != code:
+                if unparsed != original_code:
                     result["rewritten_script"] = unparsed
                     try:
                         with open(args.script, "w") as f:
@@ -917,6 +1054,32 @@ def main():
                 start_f, end_f = args.render_frames
                 seq_info = render_sequence_preview(scene, args.render_dir, start_f, end_f, engine, preview_opts)
                 result["sequence_render"] = seq_info
+
+            # 6. Multi-engine scrub strip: evenly spaced frames for viewport scrubbing.
+            if getattr(args, "scrub_dir", None) and render_controller is not None:
+                try:
+                    strip = render_controller.render_preview_frames(
+                        args.scrub_dir,
+                        engine=args.scrub_engine,
+                        samples=args.scrub_samples,
+                        max_frames=max(1, args.scrub_frames),
+                    )
+                    result["render_artifacts"] = {
+                        "engine": strip.get("engine"),
+                        "samples": strip.get("samples"),
+                        "frames": [
+                            {
+                                "frame": int(f["frame"]),
+                                "path": f["path"],
+                                "width": int(f.get("width") or 0),
+                                "height": int(f.get("height") or 0),
+                                "nonblank": bool(f.get("nonblank")),
+                            }
+                            for f in strip.get("frames", [])
+                        ],
+                    }
+                except Exception as scrub_err:
+                    result["warnings"].append(f"Scrub strip render failed: {scrub_err}")
 
     except Exception as e:
         result["stage"] = "harness_error"

@@ -48,6 +48,48 @@ pub struct CheckDetail {
     pub detail: String,
 }
 
+/// A single auditable AST rewrite applied by the harness compatibility pass.
+/// Every automatic script transformation is recorded here so evals stay honest
+/// (raw vs rewritten pass rates can be reported separately).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/ui/src/bindings/")]
+pub struct AstRewrite {
+    pub line: u32,
+    pub rule_id: String,
+    pub before: String,
+    pub after: String,
+    pub reason: String,
+}
+
+/// A static (pre-execution) warning from the untrusted-code scanner.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/ui/src/bindings/")]
+pub struct StaticWarning {
+    pub line: u32,
+    pub code: String,
+    pub message: String,
+}
+
+/// One rendered scrub-strip frame produced by `render_controller.py`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/ui/src/bindings/")]
+pub struct ScrubFrameArtifact {
+    pub frame: u32,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub nonblank: bool,
+}
+
+/// Multi-engine scrub-strip render output (harness `--scrub-*` arguments).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/ui/src/bindings/")]
+pub struct RenderArtifacts {
+    pub engine: String,
+    pub samples: u32,
+    pub frames: Vec<ScrubFrameArtifact>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../apps/desktop/ui/src/bindings/")]
 pub struct HarnessResult {
@@ -62,6 +104,15 @@ pub struct HarnessResult {
     pub duration_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewritten_script: Option<String>,
+    /// Auditable record of every AST compatibility rewrite applied before exec().
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrites: Vec<AstRewrite>,
+    /// Structured static-analysis warnings (network/process imports, unsafe calls).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_warnings: Vec<StaticWarning>,
+    /// Evenly-spaced rendered frames for viewport scrubbing (multi-engine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_artifacts: Option<RenderArtifacts>,
 }
 
 /// Viewpoint used when rendering a preview frame (the harness `--view` argument).
