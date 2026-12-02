@@ -41,17 +41,50 @@ export function EditorPanel() {
         'editor.inactiveSelectionBackground': '#172538',
       },
     });
+    // Pitch-black workbench theme for the code/AST views.
+    monaco.editor.defineTheme('flinch-obsidian', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [
+        { token: 'comment', foreground: '525866', fontStyle: 'italic' },
+        { token: 'keyword', foreground: '38BDF8' },
+        { token: 'string', foreground: 'A7F3D0' },
+        { token: 'number', foreground: 'FBBF24' },
+        { token: 'type', foreground: 'C084FC' },
+      ],
+      colors: {
+        'editor.background': '#000000',
+        'editor.foreground': '#E5E7EB',
+        'editorGutter.background': '#000000',
+        'editorLineNumber.foreground': '#3F4451',
+        'editorLineNumber.activeForeground': '#E5E7EB',
+        'editor.lineHighlightBackground': '#0D1017',
+        'editor.selectionBackground': '#1D2B3A',
+        'diffEditor.insertedTextBackground': '#064E3B55',
+        'diffEditor.removedTextBackground': '#7F1D1D55',
+      },
+    });
   };
 
+  const [codeTheme, setCodeTheme] = useState<'cursor-dark' | 'flinch-obsidian'>('cursor-dark');
   const monacoTheme =
     theme === 'light' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: light)').matches)
       ? 'vs-light'
-      : 'cursor-dark';
+      : codeTheme;
 
   const currentAttempt  = attempts[activeAttemptIndex];
   const previousAttempt = activeAttemptIndex > 0 ? attempts[activeAttemptIndex - 1] : null;
   const script          = currentAttempt ? currentAttempt.script : DEFAULT_SCRIPT;
-  const isDiffMode      = Boolean(previousAttempt && currentAttempt && currentAttempt.script !== previousAttempt.script);
+  // AST diff: raw extracted script vs what the compatibility rewriter actually ran.
+  const extractedScript = currentAttempt?.extracted_script ?? null;
+  const hasAstRewrite   = Boolean(extractedScript && extractedScript !== script);
+  const [astDiff, setAstDiff] = useState(false);
+  useEffect(() => { if (!hasAstRewrite) setAstDiff(false); }, [hasAstRewrite]);
+  const rewrites        = currentAttempt?.harness_result?.rewrites ?? [];
+  const diffOriginal    = astDiff ? (extractedScript ?? '') : (previousAttempt?.script ?? '');
+  const isDiffMode      = astDiff
+    ? hasAstRewrite
+    : Boolean(previousAttempt && currentAttempt && currentAttempt.script !== previousAttempt.script);
   const hasError        = Boolean(currentAttempt?.harness_result && !currentAttempt.harness_result.ok);
   const isSuccess       = Boolean(currentAttempt?.harness_result?.ok);
 
@@ -194,6 +227,44 @@ export function EditorPanel() {
               <Code2 size={16} /> <span>Code</span>
             </button>
           </div>
+
+          {/* Diff mode: attempt-over-attempt or AST raw-vs-rewritten */}
+          <div className="flex items-center gap-1 bg-flinch-surface/60 p-1 rounded-md border border-flinch-border-dim ml-2">
+            <button
+              onClick={() => setAstDiff(false)}
+              disabled={!previousAttempt}
+              className={cn(
+                "px-3 py-1.5 text-sm font-medium rounded flinch-transition flex items-center gap-1.5",
+                !astDiff ? "bg-flinch-accent text-white shadow-xs" : "text-flinch-text-muted hover:text-flinch-text",
+                !previousAttempt && "opacity-40"
+              )}
+              title="Diff between attempts"
+            >
+              Attempt Δ
+            </button>
+            <button
+              onClick={() => setAstDiff(true)}
+              disabled={!hasAstRewrite}
+              className={cn(
+                "px-3 py-1.5 text-sm font-medium rounded flinch-transition flex items-center gap-1.5",
+                astDiff ? "bg-flinch-accent text-white shadow-xs" : "text-flinch-text-muted hover:text-flinch-text",
+                !hasAstRewrite && "opacity-40"
+              )}
+              title="Diff: raw extracted script vs AST-rewritten script that actually ran"
+            >
+              AST Δ{rewrites.length > 0 ? ` (${rewrites.length})` : ''}
+            </button>
+            <button
+              onClick={() => setCodeTheme(codeTheme === 'flinch-obsidian' ? 'cursor-dark' : 'flinch-obsidian')}
+              className={cn(
+                "px-3 py-1.5 text-sm font-medium rounded flinch-transition",
+                codeTheme === 'flinch-obsidian' ? "bg-flinch-accent text-white shadow-xs" : "text-flinch-text-muted hover:text-flinch-text"
+              )}
+              title="Toggle pitch-black editor theme"
+            >
+              ◐
+            </button>
+          </div>
         </div>
 
         {/* Status + Export actions */}
@@ -260,11 +331,11 @@ export function EditorPanel() {
               <span>{currentAttempt ? `Attempt ${activeAttemptIndex + 1}` : 'Live Editor'}</span>
             </div>
             <div className="flex-1 min-h-0">
-              {isDiffMode && previousAttempt ? (
+              {isDiffMode && (astDiff ? hasAstRewrite : previousAttempt) ? (
                 <DiffEditor
                   language="python" theme={monacoTheme}
                   beforeMount={handleEditorWillMount}
-                  original={previousAttempt.script}
+                  original={diffOriginal}
                   modified={script}
                   options={{
                     readOnly: false, minimap: { enabled: false }, scrollBeyondLastLine: false,
@@ -299,11 +370,11 @@ export function EditorPanel() {
                 <span>{currentAttempt ? `Attempt ${activeAttemptIndex + 1}` : 'Live Editor'}</span>
               </div>
               <div className="flex-1 min-h-0">
-                {isDiffMode && previousAttempt ? (
+                {isDiffMode && (astDiff ? hasAstRewrite : previousAttempt) ? (
                   <DiffEditor
                     language="python" theme={monacoTheme}
                     beforeMount={handleEditorWillMount}
-                    original={previousAttempt.script}
+                    original={diffOriginal}
                     modified={script}
                     options={{
                       readOnly: false, minimap: { enabled: false }, scrollBeyondLastLine: false,
@@ -411,6 +482,23 @@ export function EditorPanel() {
           </span>
           <span className="text-flinch-border">|</span>
           <span>{currentAttempt.harness_result.duration_ms}ms</span>
+        </div>
+      )}
+
+      {/* ── AST rewrite audit bar ───────────────────────────── */}
+      {rewrites.length > 0 && (
+        <div className="px-4 py-2 border-t border-flinch-border-dim bg-flinch-panel/60 shrink-0">
+          <div className="text-2xs font-mono text-flinch-text-muted mb-1">
+            AST compatibility rewrites applied ({rewrites.length}) — toggle "AST Δ" above to inspect
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-0.5">
+            {rewrites.map((r, i) => (
+              <span key={i} className="text-2xs font-mono text-flinch-text-dim" title={r.reason}>
+                <span className="text-flinch-warning">{r.rule_id}</span>
+                {r.line ? ` @L${r.line}` : ''}: {r.before} → {r.after}
+              </span>
+            ))}
+          </div>
         </div>
       )}
     </div>
