@@ -12,7 +12,9 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only app: rlib is sufficient for the bin target. cdylib/staticlib
+# are only needed for Tauri mobile builds and break linking on windows-gnu.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -26,17 +28,8 @@ flinch-core = { version = "0.1.0", path = "../../../crates/flinch-core" }
 toml = "1.1.6"
 tauri-plugin-dialog = "2.8.1"
 keyring = "4.2.0"
-reqwest = { version = "0.13.5", features = ["json"] }
+reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1.53.2", features = ["process", "rt", "rt-multi-thread", "macros", "sync"] }
 sysinfo = "0.33"
 base64 = "0.23.1"
 uuid = { version = "1", features = ["v4"] }
-
-
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = 3
-panic = "abort"
-strip = true

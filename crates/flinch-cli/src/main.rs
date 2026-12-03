@@ -336,9 +336,7 @@ async fn main() -> anyhow::Result<()> {
 
             let _ = store.finish_eval_run(&eval_run_id);
 
-            let pct = |n: usize| -> usize {
-                (n * 100).checked_div(total_cases).unwrap_or(0)
-            };
+            let pct = |n: usize| -> usize { (n * 100).checked_div(total_cases).unwrap_or(0) };
             println!("\nEval Results ({} cases):", total_cases);
             println!("Executes@1: {} ({}%)", executes_at_1, pct(executes_at_1));
             println!("Pass@1: {} ({}%)", pass_at_1, pct(pass_at_1));
